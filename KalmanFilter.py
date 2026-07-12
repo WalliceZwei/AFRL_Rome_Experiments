@@ -3,23 +3,49 @@ from scipy.stats import chi2
 import numpy as np
 
 
-def create_A(dt: float) -> np.ndarray:
-    h = 0.5 * dt * dt
-    return np.array(
-        [
-            [1, 0, 0, dt, 0, 0, h, 0, 0],
-            [0, 1, 0, 0, dt, 0, 0, h, 0],
-            [0, 0, 1, 0, 0, dt, 0, 0, h],
-            [0, 0, 0, 1, 0, 0, dt, 0, 0],
-            [0, 0, 0, 0, 1, 0, 0, dt, 0],
-            [0, 0, 0, 0, 0, 1, 0, 0, dt],
-            [0, 0, 0, 0, 0, 0, 1, 0, 0],
-            [0, 0, 0, 0, 0, 0, 0, 1, 0],
-            [0, 0, 0, 0, 0, 0, 0, 0, 1],
-        ],
-        dtype=float,
-    )
+def create_A(dt: float, tau: float) -> np.ndarray:
+    """
+    Singer model state transition matrix.
+    Acceleration decays toward zero with time constant tau instead of
+    persisting indefinitely (tau -> inf recovers the pure CA model).
+    """
+    alpha = 1.0 / max(tau, 1e-6)
+    adt = alpha * dt
 
+    if adt < 1e-6:
+        # tau -> inf: falls back exactly to standard constant-acceleration model
+        a_vel, a_pos, a_acc = dt, 0.5 * dt * dt, 1.0
+    else:
+        e = np.exp(-adt)
+        a_pos = (adt - 1 + e) / (alpha**2)
+        a_vel = (1 - e) / alpha
+        a_acc = e
+
+    A = np.eye(9)
+    for k in range(3):
+        A[k, 3 + k] = dt
+        A[k, 6 + k] = a_pos
+        A[3 + k, 6 + k] = a_vel
+        A[6 + k, 6 + k] = a_acc
+    return A
+
+
+# def create_A(dt: float) -> np.ndarray:
+#     h = 0.5 * dt * dt
+#     return np.array(
+#         [
+#             [1, 0, 0, dt, 0, 0, h, 0, 0],
+#             [0, 1, 0, 0, dt, 0, 0, h, 0],
+#             [0, 0, 1, 0, 0, dt, 0, 0, h],
+#             [0, 0, 0, 1, 0, 0, dt, 0, 0],
+#             [0, 0, 0, 0, 1, 0, 0, dt, 0],
+#             [0, 0, 0, 0, 0, 1, 0, 0, dt],
+#             [0, 0, 0, 0, 0, 0, 1, 0, 0],
+#             [0, 0, 0, 0, 0, 0, 0, 1, 0],
+#             [0, 0, 0, 0, 0, 0, 0, 0, 1],
+#         ],
+#         dtype=float,
+#     )
 
 H_DEFAULT = np.array(
     [
@@ -71,38 +97,32 @@ X_DEFAULT = np.zeros(9, dtype=float)
 
 
 def update_Qvar(
-    a_prev, a, dt, sigma_a2_prev, beta_up=0.05, beta_down=0.01, floor=0.5, eps=1e-6
+    a_prev,
+    a,
+    dt,
+    sigma_a2_prev,
+    beta=0.02,
+    eps=1e-6,
 ):
-    jerk_norm = np.linalg.norm((a - a_prev) / max(dt, eps))
-    target = floor + jerk_norm
-    beta = beta_up if target > sigma_a2_prev else beta_down  # fast up, slow down
-    return float((1 - beta) * sigma_a2_prev + beta * target)
+    jerk = (a - a_prev) / max(dt, eps)
+    jerk_norm = np.linalg.norm(jerk)
+    target_sigma_a2 = 1.0 + jerk_norm
+    sigma_a2 = (1 - beta) * sigma_a2_prev + beta * target_sigma_a2
+    return float(sigma_a2)
 
 
-# def update_Qvar(
-#     a_prev,
-#     a,
-#     dt,
-#     sigma_a2_prev,
-#     beta=0.02,
-#     eps=1e-6,
-# ):
-#     jerk = (a - a_prev) / max(dt, eps)
-#     jerk_norm = np.linalg.norm(jerk)
-#     target_sigma_a2 = 1.0 + jerk_norm
-#     sigma_a2 = (1 - beta) * sigma_a2_prev + beta * target_sigma_a2
-#     return float(sigma_a2)
-
-
-def update_R(R, innovation, alpha=0.05):
+def update_R(R, innovation, alpha=0.03):
     innov_cov = np.outer(innovation, innovation)
     R_new = (1 - alpha) * R + alpha * innov_cov
     return R_new
 
 
 class KalmanFilter:
-    def __init__(self, P0=P_DEFAULT, R0=R_DEFAULT, sigma_a2=5.0):
-        self.A = create_A(1.0)  # default dt=1.0, will be updated in KalmanStep
+    def __init__(self, P0=P_DEFAULT, R0=R_DEFAULT, sigma_a2=5.0, tau=2.0):
+        self.tau = tau
+        self.A = create_A(
+            1.0, self.tau
+        )  # default dt=1.0, will be updated in KalmanStep
         self.sigma_a2 = sigma_a2
         self.Q = create_Q(
             self.sigma_a2, 1.0
@@ -123,7 +143,7 @@ class KalmanFilter:
             self.x = np.concatenate([y.copy(), np.zeros(6)])
             return self.P, self.x
 
-        self.A = create_A(dt)
+        self.A = create_A(dt, self.tau)
         self.Q = create_Q(self.sigma_a2, dt)
         x_pred = self.A @ self.x
         P_pred = self.A @ self.P @ self.A.T + self.Q
